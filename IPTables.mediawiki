@@ -1,0 +1,1241 @@
+1 A Deep Dive into Iptables and Netfilter Architecture
+      
+ 
+Introduction
+Firewalls are an important tool that can be configured to protect your servers and infrastructure. In the Linux ecosystem, iptables is a widely used firewall tool that interfaces with the kernel’s netfilter packet filtering framework. For users and administrators who don’t understand the architecture of these systems, creating reliable firewall policies can be daunting, not only due to challenging syntax, but also because of number of interrelated parts present in the framework.
+
+In this guide, we will dive into the iptables architecture with the aim of making it more comprehensible for users who need to build their own firewall policies. We will discuss how iptables interacts with netfilter and how the various components fit together to provide a comprehensive filtering and mangling system.
+
+
+What Are IPTables and Netfilter?
+The basic firewall software most commonly used in Linux is called iptables. The iptables firewall works by interacting with the packet filtering hooks in the Linux kernel’s networking stack. These kernel hooks are known as the netfilter framework.
+
+Every packet that enters networking system (incoming or outgoing) will trigger these hooks as it progresses through the stack, allowing programs that register with these hooks to interact with the traffic at key points. The kernel modules associated with iptables register at these hooks in order to ensure that the traffic conforms to the conditions laid out by the firewall rules.
+
+
+Netfilter Hooks
+There are five netfilter hooks that programs can register with. As packets progress through the stack, they will trigger the kernel modules that have registered with these hooks. The hooks that a packet will trigger depends on whether the packet is incoming or outgoing, the packet’s destination, and whether the packet was dropped or rejected at a previous point.
+
+The following hooks represent various well-defined points in the networking stack:
+
+NF_IP_PRE_ROUTING: This hook will be triggered by any incoming traffic very soon after entering the network stack. This hook is processed before any routing decisions have been made regarding where to send the packet.
+NF_IP_LOCAL_IN: This hook is triggered after an incoming packet has been routed if the packet is destined for the local system.
+NF_IP_FORWARD: This hook is triggered after an incoming packet has been routed if the packet is to be forwarded to another host.
+NF_IP_LOCAL_OUT: This hook is triggered by any locally created outbound traffic as soon it hits the network stack.
+NF_IP_POST_ROUTING: This hook is triggered by any outgoing or forwarded traffic after routing has taken place and just before being put out on the wire.
+Kernel modules that wish to register at these hooks must provide a priority number to help determine the order in which they will be called when the hook is triggered. This provides the means for multiple modules (or multiple instances of the same module) to be connected to each of the hooks with deterministic ordering. Each module will be called in turn and will return a decision to the netfilter framework after processing that indicates what should be done with the packet.
+
+
+IPTables Tables and Chains
+The iptables firewall uses tables to organize its rules. These tables classify rules according to the type of decisions they are used to make. For instance, if a rule deals with network address translation, it will be put into the nat table. If the rule is used to decide whether to allow the packet to continue to its destination, it would probably be added to the filter table.
+
+Within each iptables table, rules are further organized within separate “chains”. While tables are defined by the general aim of the rules they hold, the built-in chains represent the netfilter hooks which trigger them. Chains basically determine when rules will be evaluated.
+
+As you can see, the names of the built-in chains mirror the names of the netfilter hooks they are associated with:
+
+PREROUTING: Triggered by the NF_IP_PRE_ROUTING hook.
+INPUT: Triggered by the NF_IP_LOCAL_IN hook.
+FORWARD: Triggered by the NF_IP_FORWARD hook.
+OUTPUT: Triggered by the NF_IP_LOCAL_OUT hook.
+POSTROUTING: Triggered by the NF_IP_POST_ROUTING hook.
+Chains allow the administrator to control where in a packet’s delivery path a rule will be evaluated. Since each table has multiple chains, a table’s influence can be exerted at multiple points in processing. Because certain types of decisions only make sense at certain points in the network stack, every table will not have a chain registered with each kernel hook.
+
+There are only five netfilter kernel hooks, so chains from multiple tables are registered at each of the hooks. For instance, three tables have PREROUTING chains. When these chains register at the associated NF_IP_PRE_ROUTING hook, they specify a priority that dictates what order each table’s PREROUTING chain is called. Each of the rules inside the highest priority PREROUTING chain is evaluated sequentially before moving onto the next PREROUTING chain. We will take a look at the specific order of each chain in a moment.
+
+Which Tables are Available?
+Let’s step back for a moment and take a look at the different tables that iptables provides. These represent distinct sets of rules, organized by area of concern, for evaluating packets.
+
+The Filter Table
+The filter table is one of the most widely used tables in iptables. The filter table is used to make decisions about whether to let a packet continue to its intended destination or to deny its request. In firewall parlance, this is known as “filtering” packets. This table provides the bulk of functionality that people think of when discussing firewalls.
+
+The NAT Table
+The nat table is used to implement network address translation rules. As packets enter the network stack, rules in this table will determine whether and how to modify the packet’s source or destination addresses in order to impact the way that the packet and any response traffic are routed. This is often used to route packets to networks when direct access is not possible.
+
+The Mangle Table
+The mangle table is used to alter the IP headers of the packet in various ways. For instance, you can adjust the TTL (Time to Live) value of a packet, either lengthening or shortening the number of valid network hops the packet can sustain. Other IP headers can be altered in similar ways.
+
+This table can also place an internal kernel “mark” on the packet for further processing in other tables and by other networking tools. This mark does not touch the actual packet, but adds the mark to the kernel’s representation of the packet.
+
+The Raw Table
+The iptables firewall is stateful, meaning that packets are evaluated in regards to their relation to previous packets. The connection tracking features built on top of the netfilter framework allow iptables to view packets as part of an ongoing connection or session instead of as a stream of discrete, unrelated packets. The connection tracking logic is usually applied very soon after the packet hits the network interface.
+
+The raw table has a very narrowly defined function. Its only purpose is to provide a mechanism for marking packets in order to opt-out of connection tracking.
+
+The Security Table
+The security table is used to set internal SELinux security context marks on packets, which will affect how SELinux or other systems that can interpret SELinux security contexts handle the packets. These marks can be applied on a per-packet or per-connection basis.
+
+
+Which Chains are Implemented in Each Table?
+We have talked about tables and chains separately. Let’s go over which chains are available in each table. Implied in this discussion is a further discussion about the evaluation order of chains registered to the same hook. If three tables have PREROUTING chains, in which order are they evaluated?
+
+The following table indicates the chains that are available within each iptables table when read from left-to-right. For instance, we can tell that the raw table has both PREROUTING and OUTPUT chains. When read from top-to-bottom, it also displays the order in which each chain is called when the associated netfilter hook is triggered.
+
+A few things should be noted. In the representation below, the nat table has been split between DNAT operations (those that alter the destination address of a packet) and SNAT operations (those that alter the source address) in order to display their ordering more clearly. We have also include rows that represent points where routing decisions are made and where connection tracking is enabled in order to give a more holistic view of the processes taking place:
+
+Tables↓/Chains→	PREROUTING	INPUT	FORWARD	OUTPUT	POSTROUTING
+(routing decision)	 	 	 	✓	 
+raw	✓	 	 	✓	 
+(connection tracking enabled)	✓	 	 	✓	 
+mangle	✓	✓	✓	✓	✓
+nat (DNAT)	✓	 	 	✓	 
+(routing decision)	✓	 	 	✓	 
+filter	 	✓	✓	✓	 
+security	 	✓	✓	✓	 
+nat (SNAT)	 	✓	 	 	✓
+As a packet triggers a netfilter hook, the associated chains will be processed as they are listed in the table above from top-to-bottom. The hooks (columns) that a packet will trigger depend on whether it is an incoming or outgoing packet, the routing decisions that are made, and whether the packet passes filtering criteria.
+
+Certain events will cause a table’s chain to be skipped during processing. For instance, only the first packet in a connection will be evaluated against the NAT rules. Any nat decisions made for the first packet will be applied to all subsequent packets in the connection without additional evaluation. Responses to NAT'ed connections will automatically have the reverse NAT rules applied to route correctly.
+
+Chain Traversal Order
+Assuming that the server knows how to route a packet and that the firewall rules permit its transmission, the following flows represent the paths that will be traversed in different situations:
+
+Incoming packets destined for the local system: PREROUTING -> INPUT
+Incoming packets destined to another host: PREROUTING -> FORWARD -> POSTROUTING
+Locally generated packets: OUTPUT -> POSTROUTING
+If we combine the above information with the ordering laid out in the previous table, we can see that an incoming packet destined for the local system will first be evaluated against the PREROUTING chains of the raw, mangle, and nat tables. It will then traverse the INPUT chains of the mangle, filter, security, and nat tables before finally being delivered to the local socket.
+
+
+IPTables Rules
+Rules are placed within a specific chain of a specific table. As each chain is called, the packet in question will be checked against each rule within the chain in order. Each rule has a matching component and an action component.
+
+Matching
+The matching portion of a rule specifies the criteria that a packet must meet in order for the associated action (or “target”) to be executed.
+
+The matching system is very flexible and can be expanded significantly with iptables extensions available on the system. Rules can be constructed to match by protocol type, destination or source address, destination or source port, destination or source network, input or output interface, headers, or connection state among other criteria. These can be combined to create fairly complex rule sets to distinguish between different traffic.
+
+Targets
+A target is the action that are triggered when a packet meets the matching criteria of a rule. Targets are generally divided into two categories:
+
+Terminating targets: Terminating targets perform an action which terminates evaluation within the chain and returns control to the netfilter hook. Depending on the return value provided, the hook might drop the packet or allow the packet to continue to the next stage of processing.
+Non-terminating targets: Non-terminating targets perform an action and continue evaluation within the chain. Although each chain must eventually pass back a final terminating decision, any number of non-terminating targets can be executed beforehand.
+The availability of each target within rules will depend on context. For instance, the table and chain type might dictate the targets available. The extensions activated in the rule and the matching clauses can also affect the availability of targets.
+
+
+Jumping to User-Defined Chains
+We should mention a special class of non-terminating target: the jump target. Jump targets are actions that result in evaluation moving to a different chain for additional processing. We’ve talked quite a bit about the built-in chains which are intimately tied to the netfilter hooks that call them. However, iptables also allows administrators to create their own chains for organizational purposes.
+
+Rules can be placed in user-defined chains in the same way that they can be placed into built-in chains. The difference is that user-defined chains can only be reached by “jumping” to them from a rule (they are not registered with a netfilter hook themselves).
+
+User-defined chains act as simple extensions of the chain which called them. For instance, in a user-defined chain, evaluation will pass back to the calling chain if the end of the rule list is reached or if a RETURN target is activated by a matching rule. Evaluation can also jump to additional user-defined chains.
+
+This construct allows for greater organization and provides the framework necessary for more robust branching.
+
+
+IPTables and Connection Tracking
+We introduced the connection tracking system implemented on top of the netfilter framework when we discussed the raw table and connection state matching criteria. Connection tracking allows iptables to make decisions about packets viewed in the context of an ongoing connection. The connection tracking system provides iptables with the functionality it needs to perform “stateful” operations.
+
+Connection tracking is applied very soon after packets enter the networking stack. The raw table chains and some basic sanity checks are the only logic that is performed on packets prior to associating the packets with a connection.
+
+The system checks each packet against a set of existing connections. It will update the state of the connection in its store if needed and will add new connections to the system when necessary. Packets that have been marked with the NOTRACK target in one of the raw chains will bypass the connection tracking routines.
+
+Available States
+Connections tracked by the connection tracking system will be in one of the following states:
+
+NEW: When a packet arrives that is not associated with an existing connection, but is not invalid as a first packet, a new connection will be added to the system with this label. This happens for both connection-aware protocols like TCP and for connectionless protocols like UDP.
+ESTABLISHED: A connection is changed from NEW to ESTABLISHED when it receives a valid response in the opposite direction. For TCP connections, this means a SYN/ACK and for UDP and ICMP traffic, this means a response where source and destination of the original packet are switched.
+RELATED: Packets that are not part of an existing connection, but are associated with a connection already in the system are labeled RELATED. This could mean a helper connection, as is the case with FTP data transmission connections, or it could be ICMP responses to connection attempts by other protocols.
+INVALID: Packets can be marked INVALID if they are not associated with an existing connection and aren’t appropriate for opening a new connection, if they cannot be identified, or if they aren’t routable among other reasons.
+UNTRACKED: Packets can be marked as UNTRACKED if they’ve been targeted in a raw table chain to bypass tracking.
+SNAT: A virtual state set when the source address has been altered by NAT operations. This is used by the connection tracking system so that it knows to change the source addresses back in reply packets.
+DNAT: A virtual state set when the destination address has been altered by NAT operations. This is used by the connection tracking system so that it knows to change the destination address back when routing reply packets.
+The states tracked in the connection tracking system allow administrators to craft rules that target specific points in a connection’s lifetime. This provides the functionality needed for more thorough and secure rules.
+
+
+Conclusion
+The netfilter packet filtering framework and the iptables firewall are the basis for most firewall solutions on Linux servers. The netfilter kernel hooks are close enough to the networking stack to provide powerful control over packets as they are processed by the system. The iptables firewall leverages these capabilities to provide a flexible, extensible method of communicating policy requirements to the kernel. By learning about how these pieces fit together, you can better utilize them to control and secure your server environments.
+
+If you would like to know more about how to choose effective iptables policies, check out this guide.
+
+These guides can help you get started implementing your iptables firewall rules:
+
+How To Set Up a Firewall Using Iptables on Ubuntu 14.04
+Iptables Essentials: Common Firewall Rules and Commands
+How To Implement a Basic Firewall Template with Iptables on Ubuntu 14.04
+How To Set Up an Iptables Firewall to Protect Traffic Between your Servers
+2 How To Set Up an Iptables Firewall to Protect Traffic Between your Servers
+      
+Setting Up a Basic Firewall
+We will begin by implementing a baseline firewall configuration for each of our servers. The policy that we will be implementing takes a security-first approach. We will be locking down almost everything other than SSH traffic and then poking holes in the firewall for our specific application.
+
+The firewall in this guide provides the basic setup that we need. Install the iptables-persistent package and paste the basic rules into the /etc/iptables/rules.v4 file:
+
+Bash
+sudo apt-get update
+sudo apt-get install iptables-persistent
+sudo nano /etc/iptables/rules.v4
+Bash
+ 
+/etc/iptables/rules.v4
+*filter
+# Allow all outgoing, but drop incoming and forwarding packets by default
+:INPUT DROP [0:0]
+:FORWARD DROP [0:0]
+:OUTPUT ACCEPT [0:0]
+
+# Custom per-protocol chains
+:UDP - [0:0]
+:TCP - [0:0]
+:ICMP - [0:0]
+
+# Acceptable UDP traffic
+
+# Acceptable TCP traffic
+-A TCP -p tcp --dport 22 -j ACCEPT
+
+# Acceptable ICMP traffic
+
+# Boilerplate acceptance policy
+-A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+-A INPUT -i lo -j ACCEPT
+
+# Drop invalid packets
+-A INPUT -m conntrack --ctstate INVALID -j DROP
+
+# Pass traffic to protocol-specific chains
+## Only allow new connections (established and related should already be handled)
+## For TCP, additionally only allow new SYN packets since that is the only valid
+## method for establishing a new TCP connection
+-A INPUT -p udp -m conntrack --ctstate NEW -j UDP
+-A INPUT -p tcp --syn -m conntrack --ctstate NEW -j TCP
+-A INPUT -p icmp -m conntrack --ctstate NEW -j ICMP
+
+# Reject anything that's fallen through to this point
+## Try to be protocol-specific w/ rejection message
+-A INPUT -p udp -j REJECT --reject-with icmp-port-unreachable
+-A INPUT -p tcp -j REJECT --reject-with tcp-reset
+-A INPUT -j REJECT --reject-with icmp-proto-unreachable
+
+# Commit the changes
+COMMIT
+
+*raw
+:PREROUTING ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+COMMIT
+
+*nat
+:PREROUTING ACCEPT [0:0]
+:INPUT ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+:POSTROUTING ACCEPT [0:0]
+COMMIT
+
+*security
+:INPUT ACCEPT [0:0]
+:FORWARD ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+COMMIT
+
+*mangle
+:PREROUTING ACCEPT [0:0]
+:INPUT ACCEPT [0:0]
+:FORWARD ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+:POSTROUTING ACCEPT [0:0]
+COMMIT
+Bash
+ 
+If you are implementing this in a live environment do not reload your firewall rules yet. Loading the basic rule set outlined here will immediately drop the connection between your application and database server. We will need to adjust the rules to reflect our operational needs before reloading.
+
+
+Discover the Ports Being Used by Your Services
+In order to add exceptions to allow communication between our components, we need to know the network ports being used. We could find the correct network ports by examining our configuration files, but an application-agnostic method of finding the correct ports is to just check which services are listening for connections on each of our machines.
+
+We can use the netstat tool to find this out. Since our application is only communicating over IPv4, we will add the -4 argument but you can remove that if you are using IPv6 as well. The other arguments we need in order to find our running services are -plunt.
+
+On your web server, we would see something like this:
+
+Bash
+sudo netstat -4plunt
+Bash
+ 
+Output
+Active Internet connections (only servers)
+Proto Recv-Q Send-Q Local Address           Foreign Address         State       PID/Program name
+tcp        0      0 0.0.0.0:22              0.0.0.0:*               LISTEN      1058/sshd
+tcp        0      0 0.0.0.0:80              0.0.0.0:*               LISTEN      4187/nginx
+The first highlighted column shows the IP address and port that the service highlighted towards the end of the line is listening on. The special 0.0.0.0 address means that the service in question is listening on all available addresses.
+
+On our database server we would see something like this:
+
+Bash
+sudo netstat -4plunt
+Bash
+ 
+Output
+Active Internet connections (only servers)
+Proto Recv-Q Send-Q Local Address           Foreign Address         State       PID/Program name
+tcp        0      0 0.0.0.0:22              0.0.0.0:*               LISTEN      1097/sshd
+tcp        0      0 192.0.2.30:3306     0.0.0.0:*               LISTEN      3112/mysqld
+You can read these columns exactly the same. In the above example, the 192.0.2.30 address represents the database server’s private IP address. In the application setup, we locked MySQL down to the private interface for security reasons.
+
+Take note of the values you find in this step. These are the networking details that we need in order to adjust our firewall configuration.
+
+In our example scenario, we can note that on our web server, we need to ensure that the following ports are accessible:
+
+Port 80 on all addresses
+Port 22 on all addresses (already accounted for in firewall rules)
+Our database server would have to ensure that the following ports are accessible:
+
+Port 3306 on the address 192.0.2.30 (or the interface associated with it)
+Port 22 on all addresses (already accounted for in firewall rules)
+
+Adjust the Web Server Firewall Rules
+Now that we have the port information we need, we will adjust our web server’s firewall rule set. Open the rules file in your editor with sudo privileges:
+
+Bash
+sudo nano /etc/iptables/rules.v4
+Bash
+ 
+On the web server, we need to add port 80 to our list of acceptable traffic. Since the server is listening on all available addresses, we will not restrict the rule by interface or destination address.
+
+Our web visitors will be using the TCP protocol to connect. Our basic framework already has a custom chain called TCP for TCP application exceptions. We can add port 80 to that chain, right below the exception for our SSH port:
+
+/etc/iptables/rules.v4
+*filter
+. . .
+
+# Acceptable TCP traffic
+-A TCP -p tcp --dport 22 -j ACCEPT
+-A TCP -p tcp --dport 80 -j ACCEPT
+
+. . .
+Bash
+ 
+Our web server will initiate the connection with our database server. Our outgoing traffic is not restricted in our firewall and incoming traffic associated with established connections is permitted, so we do not have to open any additional ports on this server allow this connection.
+
+Save and close the file when you are finished. Our web server now has a firewall policy that will allow all legitimate traffic while blocking everything else.
+
+Test your rules file for syntax errors:
+
+Bash
+sudo iptables-restore -t < /etc/iptables/rules.v4
+Bash
+ 
+If no syntax errors are displayed, reload the firewall to implement the new rule set:
+
+Bash
+sudo service iptables-persistent reload
+Bash
+ 
+
+Adjust the Database Server Firewall Rules
+On our database server, we need to allow access to port 3306 on our server’s private IP address. In our case, that address was 192.0.2.30. We can limit access destined for this address specifically, or we can limit access by matching against the interface that is assigned that address.
+
+To find the network interface associated with that address, type:
+
+Bash
+ip -4 addr show scope global
+Bash
+ 
+Output
+2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc pfifo_fast state UP group default qlen 1000
+    inet 203.0.113.5/24 brd 104.236.113.255 scope global eth0
+       valid_lft forever preferred_lft forever
+3: eth1: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc pfifo_fast state UP group default qlen 1000
+    inet 192.0.2.30/24 brd 192.0.2.255 scope global eth1
+       valid_lft forever preferred_lft forever
+The highlighted areas show that the eth1 interface is associated with that address.
+
+Next, we will adjust the firewall rules on the database server. Open the rules file with sudo privileges on your database server:
+
+Bash
+sudo nano /etc/iptables/rules.v4
+Bash
+ 
+Again, we will be adding a rule to our TCP chain to form an exception for the connection between our web and database servers.
+
+If you wish to restrict access based on the actual address in question, you would add the rule like this:
+
+/etc/iptables/rules.v4
+*filter
+. . .
+
+# Acceptable TCP traffic
+-A TCP -p tcp --dport 22 -j ACCEPT
+-A TCP -p tcp --dport 3306 -d 192.0.2.30 -j ACCEPT
+
+. . .
+Bash
+ 
+If you would rather allow the exception based on the interface that houses that address, you can add a rule similar to this one instead:
+
+/etc/iptables/rules.v4
+*filter
+. . .
+
+# Acceptable TCP traffic
+-A TCP -p tcp --dport 22 -j ACCEPT
+-A TCP -p tcp --dport 3306 -i eth1 -j ACCEPT
+
+. . .
+Bash
+ 
+Save and close the file when you are finished.
+
+Check for syntax errors with this command:
+
+Bash
+sudo iptables-restore -t < /etc/iptables/rules.v4
+Bash
+ 
+When you are ready, reload the firewall rules:
+
+Bash
+sudo service iptables-persistent reload
+Bash
+ 
+Both of your servers should now be protected without restricting the necessary flow of data between them.
+
+
+Conclusion
+Implementing a proper firewall should always be part of your deployment plan when setting up an application. Although we demonstrated this configuration using the two servers running Nginx and MySQL to provide a WordPress instance, the techniques demonstrated above are applicable regardless of your specific technology choices.
+
+To learn more about firewalls and iptables specifically, take a look at the following guides:
+
+How To Choose an Effective Firewall Policy to Secure your Servers
+A Deep Dive into Iptables and Netfilter Architecture
+How To Test your Firewall Configuration with Nmap and Tcpdump
+3 How To Set Up a Firewall Using Iptables on Ubuntu 14.04
+      
+Introduction
+Setting up a good firewall is an essential step to take in securing any modern operating system. Most Linux distributions ship with a few different firewall tools that we can use to configure our firewalls. In this guide, we’ll be covering the iptables firewall.
+
+Iptables is a standard firewall included in most Linux distributions by default (a modern variant called nftables will begin to replace it). It is actually a front end to the kernel-level netfilter hooks that can manipulate the Linux network stack. It works by matching each packet that crosses the networking interface against a set of rules to decide what to do.
+
+In the previous guide, we learned how iptables rules work to block unwanted traffic. In this guide, we’ll move on to a practical example to demonstrate how to create a basic rule set for an Ubuntu 14.04 server. The resulting firewall will allow SSH and HTTP traffic.
+
+Note: This tutorial covers IPv4 security. In Linux, IPv6 security is maintained separately from IPv4. For example, “iptables” only maintains firewall rules for IPv4 addresses but it has an IPv6 counterpart called “ip6tables”, which can be used to maintain firewall rules for IPv6 network addresses.
+
+If your VPS is configured for IPv6, please remember to secure both your IPv4 and IPv6 network interfaces with the appropriate tools. For more information about IPv6 tools, refer to this guide: How To Configure Tools to Use IPv6 on a Linux VPS
+
+
+Prerequisites
+Before you start using this tutorial, you should have a separate, non-root superuser account—a user with sudo privileges—set up on your server. If you need to set this up, follow this guide: Initial Server Setup with Ubuntu 14.04.
+
+
+Basic iptables Commands
+Now that you have a good understanding of iptables concepts, we should cover the basic commands that will be used to form complex rule sets and to manage the iptables interface in general.
+
+First, you should be aware that iptables commands must be run with root privileges. This means you need to log in as root, use su or sudo -i to gain a root shell, or precede all commands with sudo. We are going to use sudo in this guide since that is the preferred method on an Ubuntu system.
+
+A good starting point is to list the current rules that are configured for iptables. You can do that with the -L flag:
+
+Bash
+sudo iptables -L
+Bash
+ 
+Output:
+Chain INPUT (policy ACCEPT)
+target     prot opt source               destination         
+
+Chain FORWARD (policy ACCEPT)
+target     prot opt source               destination         
+
+Chain OUTPUT (policy ACCEPT)
+target     prot opt source               destination
+As you can see, we have our three default chains (INPUT,OUTPUT, and FORWARD). We also can see each chain’s default policy (each chain has ACCEPT as its default policy). We also see some column headers, but we don’t see any actual rules. This is because Ubuntu doesn’t ship with a default rule set.
+
+We can see the output in a format that reflects the commands necessary to enable each rule and policy by instead using the -S flag:
+
+Bash
+sudo iptables -S
+Bash
+ 
+Output:
+-P INPUT ACCEPT
+-P FORWARD ACCEPT
+-P OUTPUT ACCEPT
+To replicate the configuration, we’d just need to type sudo iptables followed by each of the lines in the output. (Depending on the configuration, it may actually slightly more complicated if we are connected remotely so that we don’t institute a default drop policy before the rules are in place to catch and allow our current connection.)
+
+If you do have rules in place and wish to scrap them and start over, you can flush the current rules by typing:
+
+Bash
+sudo iptables -F
+Bash
+ 
+Once again, the default policy is important here, because, while all of the rules are deleted from your chains, the default policy will not change with this command. That means that if you are connected remotely, you should ensure that the default policy on your INPUT and OUTPUT chains are set to ACCEPT prior to flushing your rules. You can do this by typing:
+
+Bash
+sudo iptables -P INPUT ACCEPT
+sudo iptables -P OUTPUT ACCEPT
+sudo iptables -F
+Bash
+ 
+You can then change the default drop policy back to DROP after you’ve established rules that explicitly allow your connection. We’ll go over how to do that in a moment.
+
+
+Make your First Rule
+We’re going to start to build our firewall policies. As we said above, we’re going to be working with the INPUT chain since that is the funnel that incoming traffic will be sent through. We are going to start with the rule that we’ve talked about a bit above: the rule that explicitly accepts your current SSH connection.
+
+The full rule we need is this:
+
+Bash
+sudo iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+Bash
+ 
+This may look incredibly complicated, but most of it will make sense when we go over the components:
+
+-A INPUT: The -A flag appends a rule to the end of a chain. This is the portion of the command that tells iptables that we wish to add a new rule, that we want that rule added to the end of the chain, and that the chain we want to operate on is the INPUT chain.
+-m conntrack: iptables has a set of core functionality, but also has a set of extensions or modules that provide extra capabilities.
+In this portion of the command, we’re stating that we wish to have access to the functionality provided by the conntrack module. This module gives access to commands that can be used to make decisions based on the packet’s relationship to previous connections.
+
+–ctstate: This is one of the commands made available by calling the conntrack module. This command allows us to match packets based on how they are related to packets we’ve seen before.
+We pass it the value of ESTABLISHED to allow packets that are part of an existing connection. We pass it the value of RELATED to allow packets that are associated with an established connection. This is the portion of the rule that matches our current SSH session.
+
+-j ACCEPT: This specifies the target of matching packets. Here, we tell iptables that packets that match the preceding criteria should be accepted and allowed through.
+We put this rule at the beginning because we want to make sure the connections we are already using are matched, accepted, and pulled out of the chain before reaching any DROP rules.
+
+We can see the changes if we list the rules:
+
+Bash
+sudo iptables -L
+Bash
+ 
+Output:
+Chain INPUT (policy ACCEPT)
+target     prot opt source               destination         
+ACCEPT     all  --  anywhere             anywhere             ctstate RELATED,ESTABLISHED
+
+Chain FORWARD (policy ACCEPT)
+target     prot opt source               destination         
+
+Chain OUTPUT (policy ACCEPT)
+target     prot opt source               destination
+Now that you know the general syntax, let’s continue by adding some more cases where we want to accept the connection.
+
+
+Accept Other Necessary Connections
+We have told iptables to keep open any connections that are already open and to allow new connections related to those connections. However, we need to create some rules to establish when we want to accept new connections that don’t meet those criteria.
+
+We want to keep two ports open specifically. We want to keep our SSH port open (we’re going to assume in this guide that this is the default 22. If you’ve changed this in your SSH configuration, modify your value here). We are also going to assume that this computer is running a web server on the default port 80. If this is not the case for you, you don’t have to add that rule.
+
+The two lines we’re going to use to add these rules are:
+
+Bash
+sudo iptables -A INPUT -p tcp --dport 22 -j ACCEPT
+sudo iptables -A INPUT -p tcp --dport 80 -j ACCEPT
+Bash
+ 
+As you can see, these are very similar to our first rule, but perhaps more simple. The new options are:
+
+-p tcp: This option matches packets if the protocol being used is TCP. This is a connection-based protocol that will be used by most applications because it allows for reliable communication.
+–dport: This option is available if the -p tcp flag is given. It gives a further requirement of matching the destination port for the matching packet. The first rule matches for TCP packets destined for port 22, while the second rule matches TCP traffic pointed towards port 80.
+There is one more accept rule that we need to ensure that our server can function correctly. Often, services on the computer communicate with each other by sending network packets to each other. They do this by utilizing a pseudo network interface called the loopback device, which directs traffic back to itself rather than to other computers.
+
+So if one service wants to communicate with another service that is listening for connections on port 4555, it can send a packet to port 4555 of the loopback device. We want this type of behavior to be allowed, because it is essential for the correct operation of many programs.
+
+The rule we need to add is this:
+
+Bash
+sudo iptables -I INPUT 1 -i lo -j ACCEPT
+Bash
+ 
+This looks a bit different than our other commands. Let’s go over what it is doing:
+
+-I INPUT 1: The -I flag tells iptables to insert a rule. This is different than the -A flag which appends a rule to the end. The -I flag takes a chain and the rule position where you want to insert the new rule.
+In this case, we’re adding this rule as the very first rule of the INPUT chain. This will bump the rest of the rules down. We want this at the top because it is fundamental and should not be affected by subsequent rules.
+
+-i lo: This component of the rule matches if the interface that the packet is using is the “lo” interface. The “lo” interface is another name for the loopback device. This means that any packet using that interface to communicate (packets generated on our server, for our server) should be accepted.
+To see our current rules, we should use the -S flag. This is because the -L flag doesn’t include some information, like the interface that a rule is tied to, which is an important part of the rule we just added:
+
+Bash
+sudo iptables -S
+Bash
+ 
+Output:
+-P INPUT ACCEPT
+-P FORWARD ACCEPT
+-P OUTPUT ACCEPT
+-A INPUT -i lo -j ACCEPT
+-A INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+-A INPUT -p tcp -m tcp --dport 22 -j ACCEPT
+-A INPUT -p tcp -m tcp --dport 80 -j ACCEPT
+
+Implementing a Drop Rule
+We now have four separate rules that explicitly accept packets based on certain criteria. However, our firewall currently is not blocking anything.
+
+If a packet enters the INPUT chain and doesn’t match one of the four rules that we made, it is being passed to our default policy, which is to accept the packet anyways. We need to change this.
+
+There are two different ways that we can do this, with some pretty important differences.
+
+The first way we could do this is to modify the default policy of our INPUT chain. We can do this by typing:
+
+Bash
+sudo iptables -P INPUT DROP
+Bash
+ 
+This will catch any packets that fall through our INPUT chain, and drop them. This is what we call a default drop policy. One of the implications of this type of a design is that it falls back on dropping packets if the rules are flushed.
+
+This may be more secure, but also can have serious consequences if you don’t have another way of accessing your server. With DigitalOcean, you can log in through our web console to get access to your server if this happens. The web console acts as a virtual local connection, so iptables rules will not affect it.
+
+You may like your server to automatically drop all connections in the event that the rules are dumped. This would prevent your server from being left wide open. This also means that you can easily append rules to the bottom of the chain easily while still dropping packets as you’d like.
+
+The alternative approach is to keep the default policy for the chain as accept and add a rule that drops every remaining packet to the bottom of the chain itself.
+
+If you changed the default policy for the INPUT chain above, you can set it back to follow along by typing:
+
+Bash
+sudo iptables -P INPUT ACCEPT
+Bash
+ 
+Now, you can add a rule to the bottom of the chain that will drop any remaining packets:
+
+Bash
+sudo iptables -A INPUT -j DROP
+Bash
+ 
+The result under normal operating conditions is exactly the same as a default drop policy. This rule works by matching every remaining packet that reaches it. This prevents a packet from ever dropping all of the way through the chain to reach the default policy.
+
+Basically, this is used to keep the default policy to accept traffic. That way, if there are any problems and the rules are flushed, you will still be able to access the machine over the network. This is a way of implementing a default action without altering the policy that will be applied to an empty chain.
+
+Of course, this also means that any rule that any additional rule that you wish to add to the end of the chain will have to be added before the drop rule. You can do this either by temporarily removing the drop rule:
+
+Bash
+sudo iptables -D INPUT -j DROP
+sudo iptables -A INPUT new_rule_here
+sudo iptables -A INPUT -j DROP
+Bash
+ 
+Or, you can insert rules that you need at the end of the chain (but prior to the drop) by specifying the line number. To insert a rule at line number 4, you could type:
+
+Bash
+sudo iptables -I INPUT 4 new_rule_here
+Bash
+ 
+If you are having trouble knowing which line number each rule is, you can tell iptables to number the rules by typing:
+
+Bash
+sudo iptables -L --line-numbers
+Bash
+ 
+Output:
+Chain INPUT (policy DROP)
+num  target     prot opt source               destination         
+1    ACCEPT     all  --  anywhere             anywhere            
+2    ACCEPT     all  --  anywhere             anywhere             ctstate RELATED,ESTABLISHED
+3    ACCEPT     tcp  --  anywhere             anywhere             tcp dpt:ssh
+4    ACCEPT     tcp  --  anywhere             anywhere             tcp dpt:http
+
+Chain FORWARD (policy ACCEPT)
+num  target     prot opt source               destination         
+
+Chain OUTPUT (policy ACCEPT)
+num  target     prot opt source               destination
+This can be helpful to make sure you are adding your rule at the appropriate position.
+
+
+Listing and Deleting Iptables Rules
+If you want to learn the details about listing and deleting iptables rules, check out this tutorial: How To List and Delete Iptables Firewall Rules.
+
+
+Saving your Iptables Configuration
+By default, the rules that you add to iptables are ephemeral. This means that when you restart your server, your iptables rules will be gone.
+
+This is actually a feature for some user because it gives them an avenue to get back in if they have accidentally locked themselves out of the server. However, most users will want a way to automatically save the rules you have created and to load them when the server starts.
+
+There are a few ways to do this, but the easiest way is with the iptables-persistent package. You can download this from Ubuntu’s default repositories:
+
+Bash
+sudo apt-get update
+sudo apt-get install iptables-persistent
+Bash
+ 
+During the installation, you will be asked if you would like to save your current rules to be automatically loaded. If you are happy with your current configuration (and you have tested your ability to create independent SSH connections, you can select to save your current rules.
+
+It will also ask you if you want to save the IPv6 rules that you have configured. These are configured through a separate utility called ip6tables which controls the flow of IPv6 packets in almost the same way.
+
+Once the installation is complete, you will have a new service called iptables-persistent that is configured to run at boot. This service will load in your rules and apply them when the server is started.
+
+Saving Updates
+If you ever update your firewall and want to preserve the changes, you must save your iptables rules for them to be persistent.
+
+Save your firewall rules with this command:
+
+Bash
+sudo invoke-rc.d iptables-persistent save
+Bash
+ 
+
+Conclusion
+You should now have a good starting point to developing a firewall that addresses your needs. There are many other firewall utilities and some that may be easier, but iptables is a good learning tool, if only because it exposes some of the underlying netfilter structure and because it is present in so many systems.
+
+To learn more about securing your network with iptables, check out these tutorials:
+
+How To Implement a Basic Firewall Template with Iptables on Ubuntu 14.04
+Iptables Essentials: Common Firewall Rules and Commands
+How To Set Up an Iptables Firewall to Protect Traffic Between your Servers
+A Deep Dive into Iptables and Netfilter Architecture
+How To Test your Firewall Configuration with Nmap and Tcpdump
+4 Iptables Essentials: Common Firewall Rules and Commands
+      
+Introduction
+Iptables is the software firewall that is included with most Linux distributions by default. This cheat sheet-style guide provides a quick reference to iptables commands that will create firewall rules are useful in common, everyday scenarios. This includes iptables examples of allowing and blocking various services by port, network interface, and source IP address.
+
+How To Use This Guide
+If you are just getting started with configuring your iptables firewall, check out our introduction to iptables
+Most of the rules that are described here assume that your iptables is set to DROP incoming traffic, through the default input policy, and you want to selectively allow traffic in
+Use whichever subsequent sections are applicable to what you are trying to achieve. Most sections are not predicated on any other, so you can use the examples below independently
+Use the Contents menu on the right side of this page (at wide page widths) or your browser’s find function to locate the sections you need
+Copy and paste the command-line examples given, substituting the values in red with your own values
+Keep in mind that the order of your rules matter. All of these iptables commands use the -A option to append the new rule to the end of a chain. If you want to put it somewhere else in the chain, you can use the -I option which allows you to specify the position of the new rule (or simply place it at the beginning of the chain by not specifying a rule number).
+
+Note: When working with firewalls, take care not to lock yourself out of your own server by blocking SSH traffic (port 22, by default). If you lose access due to your firewall settings, you may need to connect to it via the console to fix your access. Once you are connected via the console, you can change your firewall rules to allow SSH access (or allow all traffic). If your saved firewall rules allow SSH access, another method is to reboot your server.
+
+Remember that you can check your current iptables ruleset with sudo iptables -S and sudo iptables -L.
+
+Let’s take a look at the iptables commands!
+
+
+Saving Rules
+Iptables rules are ephemeral, which means they need to be manually saved for them to persist after a reboot.
+
+Ubuntu
+On Ubuntu, the easiest way to save iptables rules, so they will survive a reboot, is to use the iptables-persistent package. Install it with apt-get like this:
+
+Bash
+sudo apt-get install iptables-persistent
+Bash
+ 
+During the installation, you will asked if you want to save your current firewall rules.
+
+If you update your firewall rules and want to save the changes, run this command:
+
+Bash
+sudo netfilter-persistent save
+Bash
+ 
+On versions of Ubuntu prior to 16.04, run this command instead:
+
+Bash
+sudo invoke-rc.d iptables-persistent save
+Bash
+ 
+CentOS 6 and Older
+On CentOS 6 and older—CentOS 7 uses FirewallD by default—you can use the iptables init script to save your iptables rules:
+
+Bash
+sudo service iptables save
+Bash
+ 
+This will save your current iptables rules to the /etc/sysconfig/iptables file.
+
+
+Listing and Deleting Rules
+If you want to learn how to list and delete iptables rules, check out this tutorial: How To List and Delete Iptables Firewall Rules.
+
+
+Generally Useful Rules
+This section includes a variety of iptables commands that will create rules that are generally useful on most servers.
+
+Allow Loopback Connections
+The loopback interface, also referred to as lo, is what a computer uses to forward network connections to itself. For example, if you run ping localhost or ping 127.0.0.1, your server will ping itself using the loopback. The loopback interface is also used if you configure your application server to connect to a database server with a “localhost” address. As such, you will want to be sure that your firewall is allowing these connections.
+
+To accept all traffic on your loopback interface, run these commands:
+
+Bash
+sudo iptables -A INPUT -i lo -j ACCEPT
+sudo iptables -A OUTPUT -o lo -j ACCEPT
+Bash
+ 
+Allow Established and Related Incoming Connections
+As network traffic generally needs to be two-way—incoming and outgoing—to work properly, it is typical to create a firewall rule that allows established and related incoming traffic, so that the server will allow return traffic to outgoing connections initiated by the server itself. This command will allow that:
+
+Bash
+sudo iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+Bash
+ 
+Allow Established Outgoing Connections
+You may want to allow outgoing traffic of all established connections, which are typically the response to legitimate incoming connections. This command will allow that:
+
+Bash
+sudo iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED -j ACCEPT
+Bash
+ 
+Internal to External
+Assuming eth0 is your external network, and eth1 is your internal network, this will allow your internal to access the external:
+
+Bash
+sudo iptables -A FORWARD -i eth1 -o eth0 -j ACCEPT
+Bash
+ 
+Drop Invalid Packets
+Some network traffic packets get marked as invalid. Sometimes it can be useful to log this type of packet but often it is fine to drop them. Do so with this command:
+
+Bash
+sudo iptables -A INPUT -m conntrack --ctstate INVALID -j DROP
+Bash
+ 
+
+Block an IP Address
+To block network connections that originate from a specific IP address, 15.15.15.51 for example, run this command:
+
+Bash
+sudo iptables -A INPUT -s 15.15.15.51 -j DROP
+Bash
+ 
+In this example, -s 15.15.15.51 specifies a source IP address of “15.15.15.51”. The source IP address can be specified in any firewall rule, including an allow rule.
+
+If you want to reject the connection instead, which will respond to the connection request with a “connection refused” error, replace “DROP” with “REJECT” like this:
+
+Bash
+sudo iptables -A INPUT -s 15.15.15.51 -j REJECT
+Bash
+ 
+Block Connections to a Network Interface
+To block connections from a specific IP address, e.g. 15.15.15.51, to a specific network interface, e.g. eth0, use this command:
+
+Bash
+iptables -A INPUT -i eth0 -s 15.15.15.51 -j DROP
+Bash
+ 
+This is the same as the previous example, with the addition of -i eth0. The network interface can be specified in any firewall rule, and is a great way to limit the rule to a particular network.
+
+
+Service: SSH
+If you’re using a cloud server, you will probably want to allow incoming SSH connections (port 22) so you can connect to and manage your server. This section covers how to configure your firewall with various SSH-related rules.
+
+Allow All Incoming SSH
+To allow all incoming SSH connections run these commands:
+
+Bash
+sudo iptables -A INPUT -p tcp --dport 22 -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT
+sudo iptables -A OUTPUT -p tcp --sport 22 -m conntrack --ctstate ESTABLISHED -j ACCEPT
+Bash
+ 
+The second command, which allows the outgoing traffic of established SSH connections, is only necessary if the OUTPUT policy is not set to ACCEPT.
+
+Allow Incoming SSH from Specific IP address or subnet
+To allow incoming SSH connections from a specific IP address or subnet, specify the source. For example, if you want to allow the entire 15.15.15.0/24 subnet, run these commands:
+
+Bash
+sudo iptables -A INPUT -p tcp -s 15.15.15.0/24 --dport 22 -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT
+sudo iptables -A OUTPUT -p tcp --sport 22 -m conntrack --ctstate ESTABLISHED -j ACCEPT
+Bash
+ 
+The second command, which allows the outgoing traffic of established SSH connections, is only necessary if the OUTPUT policy is not set to ACCEPT.
+
+Allow Outgoing SSH
+If your firewall OUTPUT policy is not set to ACCEPT, and you want to allow outgoing SSH connections—your server initiating an SSH connection to another server—you can run these commands:
+
+Bash
+sudo iptables -A OUTPUT -p tcp --dport 22 -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT
+sudo iptables -A INPUT -p tcp --sport 22 -m conntrack --ctstate ESTABLISHED -j ACCEPT
+Bash
+ 
+Allow Incoming Rsync from Specific IP Address or Subnet
+Rsync, which runs on port 873, can be used to transfer files from one computer to another.
+
+To allow incoming rsync connections from a specific IP address or subnet, specify the source IP address and the destination port. For example, if you want to allow the entire 15.15.15.0/24 subnet to be able to rsync to your server, run these commands:
+
+Bash
+sudo iptables -A INPUT -p tcp -s 15.15.15.0/24 --dport 873 -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT
+sudo iptables -A OUTPUT -p tcp --sport 873 -m conntrack --ctstate ESTABLISHED -j ACCEPT
+Bash
+ 
+The second command, which allows the outgoing traffic of established rsync connections, is only necessary if the OUTPUT policy is not set to ACCEPT.
+
+
+Service: Web Server
+Web servers, such as Apache and Nginx, typically listen for requests on port 80 and 443 for HTTP and HTTPS connections, respectively. If your default policy for incoming traffic is set to drop or deny, you will want to create rules that will allow your server to respond to those requests.
+
+Allow All Incoming HTTP
+To allow all incoming HTTP (port 80) connections run these commands:
+
+Bash
+sudo iptables -A INPUT -p tcp --dport 80 -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT
+sudo iptables -A OUTPUT -p tcp --sport 80 -m conntrack --ctstate ESTABLISHED -j ACCEPT
+Bash
+ 
+The second command, which allows the outgoing traffic of established HTTP connections, is only necessary if the OUTPUT policy is not set to ACCEPT.
+
+Allow All Incoming HTTPS
+To allow all incoming HTTPS (port 443) connections run these commands:
+
+Bash
+sudo iptables -A INPUT -p tcp --dport 443 -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT
+sudo iptables -A OUTPUT -p tcp --sport 443 -m conntrack --ctstate ESTABLISHED -j ACCEPT
+Bash
+ 
+The second command, which allows the outgoing traffic of established HTTP connections, is only necessary if the OUTPUT policy is not set to ACCEPT.
+
+Allow All Incoming HTTP and HTTPS
+If you want to allow both HTTP and HTTPS traffic, you can use the multiport module to create a rule that allows both ports. To allow all incoming HTTP and HTTPS (port 443) connections run these commands:
+
+Bash
+sudo iptables -A INPUT -p tcp -m multiport --dports 80,443 -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT
+sudo iptables -A OUTPUT -p tcp -m multiport --dports 80,443 -m conntrack --ctstate ESTABLISHED -j ACCEPT
+Bash
+ 
+The second command, which allows the outgoing traffic of established HTTP and HTTPS connections, is only necessary if the OUTPUT policy is not set to ACCEPT.
+
+
+Service: MySQL
+MySQL listens for client connections on port 3306. If your MySQL database server is being used by a client on a remote server, you need to be sure to allow that traffic.
+
+Allow MySQL from Specific IP Address or Subnet
+To allow incoming MySQL connections from a specific IP address or subnet, specify the source. For example, if you want to allow the entire 15.15.15.0/24 subnet, run these commands:
+
+Bash
+sudo iptables -A INPUT -p tcp -s 15.15.15.0/24 --dport 3306 -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT
+sudo iptables -A OUTPUT -p tcp --sport 3306 -m conntrack --ctstate ESTABLISHED -j ACCEPT
+Bash
+ 
+The second command, which allows the outgoing traffic of established MySQL connections, is only necessary if the OUTPUT policy is not set to ACCEPT.
+
+Allow MySQL to Specific Network Interface
+To allow MySQL connections to a specific network interface—say you have a private network interface eth1, for example—use these commands:
+
+Bash
+sudo iptables -A INPUT -i eth1 -p tcp --dport 3306 -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT
+sudo iptables -A OUTPUT -o eth1 -p tcp --sport 3306 -m conntrack --ctstate ESTABLISHED -j ACCEPT
+Bash
+ 
+The second command, which allows the outgoing traffic of established MySQL connections, is only necessary if the OUTPUT policy is not set to ACCEPT.
+
+
+Service: PostgreSQL
+PostgreSQL listens for client connections on port 5432. If your PostgreSQL database server is being used by a client on a remote server, you need to be sure to allow that traffic.
+
+PostgreSQL from Specific IP Address or Subnet
+To allow incoming PostgreSQL connections from a specific IP address or subnet, specify the source. For example, if you want to allow the entire 15.15.15.0/24 subnet, run these commands:
+
+Bash
+sudo iptables -A INPUT -p tcp -s 15.15.15.0/24 --dport 5432 -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT
+sudo iptables -A OUTPUT -p tcp --sport 5432 -m conntrack --ctstate ESTABLISHED -j ACCEPT
+Bash
+ 
+The second command, which allows the outgoing traffic of established PostgreSQL connections, is only necessary if the OUTPUT policy is not set to ACCEPT.
+
+Allow PostgreSQL to Specific Network Interface
+To allow PostgreSQL connections to a specific network interface—say you have a private network interface eth1, for example—use these commands:
+
+Bash
+sudo iptables -A INPUT -i eth1 -p tcp --dport 5432 -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT
+sudo iptables -A OUTPUT -o eth1 -p tcp --sport 5432 -m conntrack --ctstate ESTABLISHED -j ACCEPT
+Bash
+ 
+The second command, which allows the outgoing traffic of established PostgreSQL connections, is only necessary if the OUTPUT policy is not set to ACCEPT.
+
+
+Service: Mail
+Mail servers, such as Sendmail and Postfix, listen on a variety of ports depending on the protocols being used for mail delivery. If you are running a mail server, determine which protocols you are using and allow the appropriate types of traffic. We will also show you how to create a rule to block outgoing SMTP mail.
+
+Block Outgoing SMTP Mail
+If your server shouldn’t be sending outgoing mail, you may want to block that kind of traffic. To block outgoing SMTP mail, which uses port 25, run this command:
+
+Bash
+sudo iptables -A OUTPUT -p tcp --dport 25 -j REJECT
+Bash
+ 
+This configures iptables to reject all outgoing traffic on port 25. If you need to reject a different service by its port number, instead of port 25, simply replace it.
+
+Allow All Incoming SMTP
+To allow your server to respond to SMTP connections, port 25, run these commands:
+
+Bash
+sudo iptables -A INPUT -p tcp --dport 25 -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT
+sudo iptables -A OUTPUT -p tcp --sport 25 -m conntrack --ctstate ESTABLISHED -j ACCEPT
+Bash
+ 
+The second command, which allows the outgoing traffic of established SMTP connections, is only necessary if the OUTPUT policy is not set to ACCEPT.
+
+Note: It is common for SMTP servers to use port 587 for outbound mail.
+
+Allow All Incoming IMAP
+To allow your server to respond to IMAP connections, port 143, run these commands:
+
+Bash
+sudo iptables -A INPUT -p tcp --dport 143 -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT
+sudo iptables -A OUTPUT -p tcp --sport 143 -m conntrack --ctstate ESTABLISHED -j ACCEPT
+Bash
+ 
+The second command, which allows the outgoing traffic of established IMAP connections, is only necessary if the OUTPUT policy is not set to ACCEPT.
+
+Allow All Incoming IMAPS
+To allow your server to respond to IMAPS connections, port 993, run these commands:
+
+Bash
+sudo iptables -A INPUT -p tcp --dport 993 -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT
+sudo iptables -A OUTPUT -p tcp --sport 993 -m conntrack --ctstate ESTABLISHED -j ACCEPT
+Bash
+ 
+The second command, which allows the outgoing traffic of established IMAPS connections, is only necessary if the OUTPUT policy is not set to ACCEPT.
+
+Allow All Incoming POP3
+To allow your server to respond to POP3 connections, port 110, run these commands:
+
+Bash
+sudo iptables -A INPUT -p tcp --dport 110 -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT
+sudo iptables -A OUTPUT -p tcp --sport 110 -m conntrack --ctstate ESTABLISHED -j ACCEPT
+Bash
+ 
+The second command, which allows the outgoing traffic of established POP3 connections, is only necessary if the OUTPUT policy is not set to ACCEPT.
+
+Allow All Incoming POP3S
+To allow your server to respond to POP3S connections, port 995, run these commands:
+
+Bash
+sudo iptables -A INPUT -p tcp --dport 995 -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT
+sudo iptables -A OUTPUT -p tcp --sport 995 -m conntrack --ctstate ESTABLISHED -j ACCEPT
+Bash
+ 
+The second command, which allows the outgoing traffic of established POP3S connections, is only necessary if the OUTPUT policy is not set to ACCEPT.
+
+
+Conclusion
+That should cover many of the commands that are commonly used when configuring an iptables firewall. Of course, iptables is a very flexible tool so feel free to mix and match the commands with different options to match your specific needs if they aren’t covered here.
+
+If you’re looking for help determining how your firewall should be set up, check out this tutorial: How To Choose an Effective Firewall Policy to Secure your Servers.
+
+ 
+
+5 How To List and Delete Iptables Firewall Rules
+      
+ntroduction
+Iptables is a firewall that plays an essential role in network security for most Linux systems. While many iptables tutorials will teach you how to create firewall rules to secure your server, this one will focus on a different aspect of firewall management: listing and deleting rules.
+
+In this tutorial, we will cover how to do the following iptables tasks:
+
+List rules
+Clear Packet and Byte Counters
+Delete rules
+Flush chains (delete all rules in a chain)
+Flush all chains and tables, delete all chains, and accept all traffic
+Note: When working with firewalls, take care not to lock yourself out of your own server by blocking SSH traffic (port 22, by default). If you lose access due to your firewall settings, you may need to connect to it via an out-of-band console to fix your access.
+
+
+Prerequisites
+This tutorial assumes you are using a Linux server with the iptables command installed, and that your user has sudo privileges.
+
+If you need help with this initial setup, please refer to our Initial Server Setup with Ubuntu 20.04 guide. It is also available for Debian and CentOS
+
+Let’s look at how to list rules first. There are two different ways to view your active iptables rules: in a table or as a list of rule specifications. Both methods provide roughly the same information in different formats.
+
+
+Listing Rules by Specification
+To list out all of the active iptables rules by specification, run the iptables command with the -S option:
+
+Bash
+sudo iptables -S
+Bash
+ 
+Output
+-P INPUT DROP
+-P FORWARD DROP
+-P OUTPUT ACCEPT
+-N ICMP
+-N TCP
+-N UDP
+-A INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+-A INPUT -i lo -j ACCEPT
+-A INPUT -m conntrack --ctstate INVALID -j DROP
+-A INPUT -p udp -m conntrack --ctstate NEW -j UDP
+-A INPUT -p tcp -m tcp --tcp-flags FIN,SYN,RST,ACK SYN -m conntrack --ctstate NEW -j TCP
+-A INPUT -p icmp -m conntrack --ctstate NEW -j ICMP
+-A INPUT -p udp -j REJECT --reject-with icmp-port-unreachable
+-A INPUT -p tcp -j REJECT --reject-with tcp-reset
+-A INPUT -j REJECT --reject-with icmp-proto-unreachable
+-A TCP -p tcp -m tcp --dport 22 -j ACCEPT
+As you can see, the output looks just like the commands that were used to create them, without the preceding iptables command. This will also look similar to the iptables rules configuration files, if you’ve ever used iptables-persistent or iptables save.
+
+Listing a Specific Chain
+If you want to limit the output to a specific chain (INPUT, OUTPUT, TCP, etc.), you can specify the chain name directly after the -S option. For example, to show all of the rule specifications in the TCP chain, you would run this command:
+
+Bash
+sudo iptables -S TCP
+Bash
+ 
+Output
+-N TCP
+-A TCP -p tcp -m tcp --dport 22 -j ACCEPT
+Now let’s take a look at the alternative way to view the active iptables rules, as a table of rules.
+
+
+Listing Rules as Tables
+Listing the iptables rules in the table view can be useful for comparing different rules against each other,
+
+To output all of the active iptables rules in a table, run the iptables command with the -L option:
+
+Bash
+sudo iptables -L
+Bash
+ 
+This will output all of current rules sorted by chain.
+
+If you want to limit the output to a specific chain (INPUT, OUTPUT, TCP, etc.), you can specify the chain name directly after the -L option.
+
+Let’s take a look at an example INPUT chain:
+
+Bash
+sudo iptables -L INPUT
+Bash
+ 
+Output
+Chain INPUT (policy DROP)
+target     prot opt source               destination
+ACCEPT     all  --  anywhere             anywhere             ctstate RELATED,ESTABLISHED
+ACCEPT     all  --  anywhere             anywhere
+DROP       all  --  anywhere             anywhere             ctstate INVALID
+UDP        udp  --  anywhere             anywhere             ctstate NEW
+TCP        tcp  --  anywhere             anywhere             tcp flags:FIN,SYN,RST,ACK/SYN ctstate NEW
+ICMP       icmp --  anywhere             anywhere             ctstate NEW
+REJECT     udp  --  anywhere             anywhere             reject-with icmp-port-unreachable
+REJECT     tcp  --  anywhere             anywhere             reject-with tcp-reset
+REJECT     all  --  anywhere             anywhere             reject-with icmp-proto-unreachable
+The first line of output indicates the chain name (INPUT, in this case), followed by its default policy (DROP). The next line consists of the headers of each column in the table, and is followed by the chain’s rules. Let’s go over what each header indicates:
+
+target: If a packet matches the rule, the target specifies what should be done with it. For example, a packet can be accepted, dropped, logged, or sent to another chain to be compared against more rules
+prot: The protocol, such as tcp, udp, icmp, or all
+opt: Rarely used, this column indicates IP options
+source: The source IP address or subnet of the traffic, or anywhere
+destination: The destination IP address or subnet of the traffic, or anywhere
+The last column, which is not labeled, indicates the options of a rule. That is, any part of the rule that isn’t indicated by the previous columns. This could be anything from source and destination ports, to the connection state of the packet.
+
+Showing Packet Counts and Aggregate Size
+When listing iptables rules, it is also possible to show the number of packets, and the aggregate size of the packets in bytes, that matched each particular rule. This is often useful when trying to get a rough idea of which rules are matching against packets. To do so, use the -L and -v option together.
+
+For example, let’s look at the INPUT chain again, with the -v option:
+
+Bash
+sudo iptables -L INPUT -v
+Bash
+ 
+Output
+Chain INPUT (policy DROP 0 packets, 0 bytes)
+ pkts bytes target     prot opt in     out     source               destination
+ 284K   42M ACCEPT     all  --  any    any     anywhere             anywhere             ctstate RELATED,ESTABLISHED
+    0     0 ACCEPT     all  --  lo     any     anywhere             anywhere
+    0     0 DROP       all  --  any    any     anywhere             anywhere             ctstate INVALID
+  396 63275 UDP        udp  --  any    any     anywhere             anywhere             ctstate NEW
+17067 1005K TCP        tcp  --  any    any     anywhere             anywhere             tcp flags:FIN,SYN,RST,ACK/SYN ctstate NEW
+ 2410  154K ICMP       icmp --  any    any     anywhere             anywhere             ctstate NEW
+  396 63275 REJECT     udp  --  any    any     anywhere             anywhere             reject-with icmp-port-unreachable
+ 2916  179K REJECT     all  --  any    any     anywhere             anywhere             reject-with icmp-proto-unreachable
+    0     0 ACCEPT     tcp  --  any    any     anywhere             anywhere             tcp dpt:ssh ctstate NEW,ESTABLISHED
+Note that the listing now has two additional columns, pkts and bytes.
+
+Now that you know how to list the active firewall rules in a variety of ways, let’s look at how you can reset the packet and byte counters.
+
+
+Resetting Packet Counts and Aggregate Size
+If you want to clear, or zero, the packet and byte counters for your rules, use the -Z option. They also reset if a reboot occurs. This is useful if you want to see if your server is receiving new traffic that matches your existing rules.
+
+To clear the counters for all chains and rules, use the -Z option by itself:
+
+Bash
+sudo iptables -Z
+Bash
+ 
+To clear the counters for all rules in a specific chain, use the -Z option and specify the chain. For example, to clear the INPUT chain counters run this command:
+
+Bash
+sudo iptables -Z INPUT
+Bash
+ 
+If you want to clear the counters for a specific rule, specify the chain name and the rule number. For example, to zero the counters for the 1st rule in the INPUT chain, run this:
+
+Bash
+sudo iptables -Z INPUT 1
+Bash
+ 
+Now that you know how to reset the iptables packet and byte counters, let’s look at the two methods that can be used to delete them.
+
+
+Deleting Rules by Specification
+One of the ways to delete iptables rules is by rule specification. To do so, you can run the iptables command with the -D option followed by the rule specification. If you want to delete rules using this method, you can use the output of the rules list, iptables -S, for some help.
+
+For example, if you want to delete the rule that drops invalid incoming packets (-A INPUT -m conntrack --ctstate INVALID -j DROP), you could run this command:
+
+Bash
+sudo iptables -D INPUT -m conntrack --ctstate INVALID -j DROP
+Bash
+ 
+Note that the -A option, which is used to indicate the rule position at creation time, should be excluded here.
+
+
+Deleting Rules by Chain and Number
+The other way to delete iptables rules is by its chain and line number. To determine a rule’s line number, list the rules in the table format and add the --line-numbers option:
+
+Bash
+sudo iptables -L --line-numbers
+Bash
+ 
+[secondary_output Output]
+Chain INPUT (policy DROP)
+num  target     prot opt source               destination
+1    ACCEPT     all  --  anywhere             anywhere             ctstate RELATED,ESTABLISHED
+2    ACCEPT     all  --  anywhere             anywhere
+3    DROP       all  --  anywhere             anywhere             ctstate INVALID
+4    UDP        udp  --  anywhere             anywhere             ctstate NEW
+5    TCP        tcp  --  anywhere             anywhere             tcp flags:FIN,SYN,RST,ACK/SYN ctstate NEW
+6    ICMP       icmp --  anywhere             anywhere             ctstate NEW
+7    REJECT     udp  --  anywhere             anywhere             reject-with icmp-port-unreachable
+8    REJECT     tcp  --  anywhere             anywhere             reject-with tcp-reset
+9    REJECT     all  --  anywhere             anywhere             reject-with icmp-proto-unreachable
+10   ACCEPT     tcp  --  anywhere             anywhere             tcp dpt:ssh ctstate NEW,ESTABLISHED
+...
+This adds the line number to each rule row, indicated by the num header.
+
+Once you know which rule you want to delete, note the chain and line number of the rule. Then run the iptables -D command followed by the chain and rule number.
+
+For example, if we want to delete the input rule that drops invalid packets, we can see that it’s rule 3 of the INPUT chain. So we should run this command:
+
+Bash
+sudo iptables -D INPUT 3
+Bash
+ 
+Now that you know how to delete individual firewall rules, let’s go over how you can flush chains of rules.
+
+
+Flushing Chains
+Iptables offers a way to delete all rules in a chain, or flush a chain. This section will cover the variety of ways to do this.
+
+Note: Be careful to not lock yourself out of your server, via SSH, by flushing a chain with a default policy of drop or deny. If you do, you may need to connect to it via the console to fix your access.
+
+Flushing a Single Chain
+To flush a specific chain, which will delete all of the rules in the chain, you may use the -F, or the equivalent --flush, option and the name of the chain to flush.
+
+For example, to delete all of the rules in the INPUT chain, run this command:
+
+Bash
+sudo iptables -F INPUT
+Bash
+ 
+Flushing All Chains
+To flush all chains, which will delete all of the firewall rules, you may use the -F, or the equivalent --flush, option by itself:
+
+Bash
+sudo iptables -F
+Bash
+ 
+
+Flushing All Rules, Deleting All Chains, and Accepting All
+This section will show you how to flush all of your firewall rules, tables, and chains, and allow all network traffic.
+
+Note: This will effectively disable your firewall. You should only follow this section if you want to start over the configuration of your firewall.
+
+First, set the default policies for each of the built-in chains to ACCEPT. The main reason to do this is to ensure that you won’t be locked out from your server via SSH:
+
+Bash
+sudo iptables -P INPUT ACCEPT
+sudo iptables -P FORWARD ACCEPT
+sudo iptables -P OUTPUT ACCEPT
+Bash
+ 
+Then flush the nat and mangle tables, flush all chains (-F), and delete all non-default chains (-X):
+
+Bash
+sudo iptables -t nat -F
+sudo iptables -t mangle -F
+sudo iptables -F
+sudo iptables -X
+Bash
+ 
+Your firewall will now allow all network traffic. If you list your rules now, you will will see there are none, and only the three default chains (INPUT, FORWARD, and OUTPUT) remain.
+
+
+Conclusion
+After going through this tutorial, you should be familiar with how to list and delete your iptables firewall rules.
+
+Remember that any iptables changes via the iptables command are ephemeral, and need to be saved to persist through server reboots. This is covered in the Saving Rules section of the Common Firewall Rules and Commands tutorial.
